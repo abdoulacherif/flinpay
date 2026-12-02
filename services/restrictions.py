@@ -97,10 +97,19 @@ def is_country_blocked(user: dict, country_code: str) -> bool:
     return (country_code or '').upper() in {c.upper() for c in blocked}
 
 
+def normalize_operator(code) -> str:
+    """'MTN_CM' -> 'mtn' : même normalisation que le routage et l'interface."""
+    return str(code or '').strip().lower().split('_')[0]
+
+
 def is_operator_blocked(user: dict, operator_code: str) -> bool:
-    blocked = user.get('restricted_operators') or []
-    operator_code = (operator_code or '').lower()
-    return any(operator_code == o.lower() or operator_code in o.lower() for o in blocked)
+    """Correspondance EXACTE sur l'opérateur normalisé. Fail-closed : un
+    opérateur vide ou inconnu est considéré comme bloqué."""
+    op = normalize_operator(operator_code)
+    if not op:
+        return True
+    blocked = {normalize_operator(o) for o in (user.get('restricted_operators') or [])}
+    return op in blocked
 
 
 # ── Actions admin (toutes journalisées) ──────────────

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flinpay · Fonctionnalités</title>
+<style nonce="{{ csp_nonce }}">
+  body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;padding:16px;background:#0b0d14;color:#e8eaf2}
+  h1{font-size:1.2rem;margin:0 0 12px} h2{font-size:1rem;margin:20px 0 8px}
+  table{width:100%;border-collapse:collapse;font-size:.85rem}
+  th,td{padding:8px;border-bottom:1px solid #22263a;text-align:left;vertical-align:middle}
+  button,select,input,textarea{font:inherit;background:#161a2b;color:#e8eaf2;border:1px solid #2b3150;border-radius:8px;padding:8px}
+  button{cursor:pointer} button.on{background:#0a6b3a} button.off{background:#7a1f1f}
+  .muted{color:#8b91a8;font-size:.8rem} .box{background:#11141f;border-radius:12px;padding:12px;margin-bottom:16px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center} .msg{margin-top:8px;font-size:.85rem}
+</style>
+</head>
+<body>
+<h1>Pilotage des fonctionnalités</h1>
+<p class="muted">Un interrupteur global vaut pour tous les comptes. Un réglage de compte prime sur le global. Chaque modification exige un motif et est journalisée.</p>
+
+<div class="box">
+  <h2>Global (tous les comptes)</h2>
+  <table><thead><tr><th>Clé</th><th>Libellé</th><th>État</th><th></th></tr></thead><tbody id="global-body"></tbody></table>
+</div>
+
+<div class="box">
+  <h2>Par compte</h2>
+  <div class="row">
+    <input id="uid" placeholder="ID du compte (uuid)" size="40">
+    <button id="load-user">Charger</button>
+  </div>
+  <table><thead><tr><th>Clé</th><th>État effectif</th><th>Source</th><th>Réglage</th></tr></thead><tbody id="user-body"></tbody></table>
+  <div id="user-msg" class="msg"></div>
+</div>
+
+<div class="box">
+  <h2>Action groupée (plusieurs comptes)</h2>
+  <textarea id="bulk-ids" rows="4" placeholder="Un ID de compte par ligne (500 max)" style="width:100%"></textarea>
+  <div class="row" style="margin-top:8px">
+    <input id="bulk-key" placeholder="clé, ex: network.orange">
+    <select id="bulk-state"><option value="false">Désactiver</option><option value="true">Activer</option><option value="">Revenir au global</option></select>
+    <input id="bulk-reason" placeholder="motif (obligatoire)" size="30">
+    <button id="bulk-go">Appliquer</button>
+  </div>
+  <div id="bulk-msg" class="msg"></div>
+</div>
+
+<script nonce="{{ csp_nonce }}">
+  const CSRF = "{{ csrf_token() }}";
+  const H = {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF};
+
+  function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+  function toggleBtn(on, onclick) {
+    const b = el('button', on ? 'Actif' : 'Inactif', on ? 'on' : 'off');
+    b.addEventListener('click', onclick); return b;
+  }
+  async function api(url, opts) {
+    const r = await fetch(url, Object.assign({credentials: 'same-origin'}, opts || {}));
+    let body = {}; try { body = await r.json(); } catch (_) {}
+    return {ok: r.ok, status: r.status, body};
+  }
+  function askReason() {
+    const v = (document.getElementById('bulk-reason').value || '').trim();
+    if (v) return v;
+    const p = window.prompt('Motif obligatoire :');
+    return p && p.trim() ? p.trim() : null;
+  }
+
+  async function loadGlobal() {
+    const body = document.getElementById('global-body'); body.textContent = '';
+    const r = await api('/api/admin/features');
+    if (!r.ok) { body.appendChild(el('tr', 'Lecture impossible')); return; }
+    r.body.items.forEach(item => {
+      const tr = el('tr');
+      tr.appendChild(el('td', item.key));
+      tr.appendChild(el('td', item.label));
+      tr.appendChild(el('td', item.enabled ? 'Actif' : 'Inactif'));
+      const td = el('td');
+      td.appendChild(toggleBtn(item.enabled, async () => {
+        const reason = askReason(); if (!reason) return;
+        const res = await api('/api/admin/features/' + encodeURIComponent(item.key), {
+          method: 'PUT', headers: H, body: JSON.stringify({enabled: !item.enabled, reason})});
+        if (!res.ok) window.alert(res.body.error || 'Échec');
+        loadGlobal();
+      }));
+      tr.appendChild(td); body.appendChild(tr);
+    });
+  }
+
+  async function loadUser() {
+    const uid = document.getElementById('uid').value.trim();
+    const body = document.getElementById('user-body'); body.textContent = '';
+    const msg = document.getElementById('user-msg'); msg.textContent = '';
+    if (!uid) return;
+    const r = await api('/api/admin/users/' + encodeURIComponent(uid) + '/features');
+    if (!r.ok) { msg.textContent = r.body.error || 'Lecture impossible'; return; }
+    r.body.items.forEach(item => {
+      const tr = el('tr');
+      tr.appendChild(el('td', item.key));
+      tr.appendChild(el('td', item.enabled ? 'Actif' : 'Inactif'));
+      tr.appendChild(el('td', item.source));
+      const td = el('td');
+      const sel = el('select');
+      [['', 'Revenir au global'], ['true', 'Forcer actif'], ['false', 'Forcer inactif']].forEach(([v, t]) => {
+        const o = el('option', t); o.value = v; sel.appendChild(o);
+      });
+      sel.value = item.source === 'compte' ? String(item.enabled) : '';
+      sel.addEventListener('change', async () => {
+        const reason = askReason(); if (!reason) { loadUser(); return; }
+        const val = sel.value === '' ? null : sel.value === 'true';
+        const res = await api('/api/admin/users/' + encodeURIComponent(uid) + '/features/' + encodeURIComponent(item.key), {
+          method: 'PUT', headers: H, body: JSON.stringify({enabled: val, reason})});
+        msg.textContent = res.ok ? 'Enregistré.' : (res.body.error || 'Échec');
+        loadUser();
+      });
+      td.appendChild(sel); tr.appendChild(td); body.appendChild(tr);
+    });
+  }
+
+  document.getElementById('load-user').addEventListener('click', loadUser);
+  document.getElementById('bulk-go').addEventListener('click', async () => {
+    const ids = document.getElementById('bulk-ids').value.split(/\s+/).filter(Boolean);
+    const key = document.getElementById('bulk-key').value.trim();
+    const st = document.getElementById('bulk-state').value;
+    const msg = document.getElementById('bulk-msg');
+    const reason = document.getElementById('bulk-reason').value.trim();
+    if (!reason) { msg.textContent = 'Motif obligatoire.'; return; }
+    const res = await api('/api/admin/features/bulk', {method: 'POST', headers: H,
+      body: JSON.stringify({user_ids: ids, key, enabled: st === '' ? null : st === 'true', reason})});
+    msg.textContent = res.ok ? ('Appliqué à ' + res.body.updated + ' compte(s).')
+                             : (res.body.error || ('Échecs : ' + (res.body.failed || []).length));
+  });
+
+  loadGlobal();
+</script>
+</body>
+</html>

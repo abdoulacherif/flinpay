@@ -10,6 +10,7 @@ from flask import request, jsonify, g, redirect, make_response
 from config import config
 from db.supabase import sb_get_one, sb_patch
 from services.activity_log import log_user_activity
+from services.restrictions import is_login_blocked, login_block_message
 
 logger = logging.getLogger('flinpay.auth')
 
@@ -87,6 +88,22 @@ def get_current_user_optional():
     return get_current_user()
 
 
+def _account_block(user, admin: bool):
+    """(message, code HTTP) si le compte ne peut pas agir, sinon None.
+    Appliqué à CHAQUE requête protégée : une restriction, un blocage ou une
+    désactivation prend effet immédiatement, même sur une session déjà ouverte."""
+    if not user.get('is_active', True):
+        return 'Compte désactivé', 403
+    if is_login_blocked(user):
+        return login_block_message(user), 403
+    if admin:
+        if not user.get('is_admin', False):
+            return 'Accès refusé', 403
+        if not user.get('totp_enabled'):
+            return 'La 2FA est obligatoire pour les comptes administrateurs', 403
+    return None
+
+
 def user_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -95,8 +112,9 @@ def user_required(f):
             if request.path.startswith('/api/'):
                 return jsonify({'ok': False, 'error': 'Non autorisé'}), 401
             return redirect('/login')
-        if not user.get('is_active', True):
-            return jsonify({'ok': False, 'error': 'Compte désactivé'}), 403
+        denied = _account_block(user, admin=False)
+        if denied:
+            return jsonify({'ok': False, 'error': denied[0]}), denied[1]
         g.current_user = user
         request.user_id = user['id']
         return f(*args, **kwargs)
@@ -104,10 +122,7 @@ def user_required(f):
 
 
 def admin_required(f):
-    """Protège une route admin. Vérifie :
-    - session valide (comme user_required)
-    - flag is_admin=True sur l'utilisateur
-    """
+    """Session valide + is_admin + 2FA active, revérifiés en base à chaque requête."""
     @wraps(f)
     def decorated(*args, **kwargs):
         user = get_current_user()
@@ -115,11 +130,11 @@ def admin_required(f):
             if request.path.startswith('/api/'):
                 return jsonify({'ok': False, 'error': 'Non autorisé'}), 401
             return redirect('/login')
-        if not user.get('is_active', True):
-            return jsonify({'ok': False, 'error': 'Compte désactivé'}), 403
-        if not user.get('is_admin', False):
-            logger.warning(f"[admin_required] accès refusé user={user['id']} path={request.path}")
-            return jsonify({'ok': False, 'error': 'Accès refusé'}), 403
+        denied = _account_block(user, admin=True)
+        if denied:
+            if not user.get('is_admin', False):
+                logger.warning(f"[admin_required] accès refusé user={user['id']} path={request.path}")
+            return jsonify({'ok': False, 'error': denied[0]}), denied[1]
         g.current_user = user
         request.user_id = user['id']
         return f(*args, **kwargs)
@@ -179,7 +194,7 @@ def _create_token(user_id, token_type, expires_in_hours=24, extra=None):
 
 
 def generate_pending_2fa_token(user_id):
-    return _create_token(user_id, 'pending_2fa', expires_in_hours=1)
+    return _create_token(user_id, 'pending_2fa', expires_in_hours=5 / 60)  # 5 minutes
 
 
 def generate_session_token(user_id, session_version=0):

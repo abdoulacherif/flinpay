@@ -31,14 +31,22 @@ logger = logging.getLogger('flinpay.routes.admin.users')
 
 admin_users_bp = Blueprint('admin_users', __name__)
 
-_BLOCKED_USER_FIELDS = {
-    'id', 'password_hash', 'totp_secret', 'totp_enabled',
-    'email_verify_token', 'balances', 'failed_login_count', 'locked_until',
+# Champs modifiables par l'admin depuis l'édition générique. Tout le reste
+# (soldes, plan, statut KYC, drapeaux, secrets) passe par une action dédiée et tracée.
+_EDITABLE_USER_FIELDS = {'firstname', 'lastname', 'company', 'phone', 'country'}
+
+# Jamais renvoyé au navigateur, même à un admin : secrets, hashes, compteurs internes.
+_SECRET_FIELDS = {
+    'password_hash', 'totp_secret', 'totp_last_step', 'session_version',
+    'login_link_token_hash', 'login_link_code_hash', 'login_link_expires_at',
+    'login_attempts', 'locked_until', 'email_verify_token_hash',
+    'password_reset_token_hash', 'password_reset_expires_at', 'kyc_id_number_hash',
+    'kyc_document_front_path', 'kyc_document_back_path', 'kyc_selfie_path',
 }
 
 
 def _strip_sensitive(user: dict) -> dict:
-    return {k: v for k, v in user.items() if k != 'password_hash'}
+    return {k: v for k, v in user.items() if k not in _SECRET_FIELDS}
 
 
 def _is_user_online(last_seen_at, now=None) -> bool:
@@ -62,7 +70,7 @@ def api_admin_get_users():
         u2 = _strip_sensitive(u)
         u2['is_online'] = _is_user_online(u.get('last_seen_at'), now)
         balances = get_balances(u)
-        u2['total_balance'] = sum(balances.values()) if balances else u.get('available_balance', 0)
+        u2['total_balance'] = sum(balances.values()) if balances else 0
         safe.append(u2)
     return jsonify({'ok': True, 'items': safe})
 
@@ -98,7 +106,8 @@ def api_admin_get_user_full(user_id):
         'created_at': k.get('created_at'), 'last_used_at': k.get('last_used_at')
     } for k in api_keys]
 
-    webhooks = sb_get_eq('webhooks', 'user_id', user_id, extra_query='order=created_at.desc')
+    webhooks = [{k: v for k, v in w.items() if k != 'secret'} for w in
+                sb_get_eq('webhooks', 'user_id', user_id, extra_query='order=created_at.desc')]
     transactions = sb_get_eq('transactions', 'user_id', user_id, extra_query='order=created_at.desc&limit=100')
     payouts = sb_get_eq('payouts', 'user_id', user_id, extra_query='order=created_at.desc')
     referred_users = sb_get_eq('users', 'referred_by', user_id, extra_query='order=created_at.desc')
@@ -120,13 +129,15 @@ def api_admin_get_user_full(user_id):
 @admin_required
 @csrf_protect
 def api_admin_update_user(user_id):
-    data = request.get_json() or {}
-    data = {k: v for k, v in data.items() if k not in _BLOCKED_USER_FIELDS}
+    body = request.get_json(silent=True) or {}
+    data = {k: v for k, v in body.items() if k in _EDITABLE_USER_FIELDS}
+    rejected = sorted(set(body) - set(data))
     if not data:
         return jsonify({'ok': False, 'error': 'Aucun champ modifiable dans la requête'}), 400
+    data = {k: (str(v).strip()[:120] if v is not None else None) for k, v in data.items()}
     ok = sb_patch('users', 'id', user_id, data)
     if ok:
-        log_admin_action('user_update', {'target_user_id': user_id, 'fields': list(data.keys())})
+        log_admin_action('user_update', {'target_user_id': user_id, 'fields': sorted(data), 'rejected': rejected})
     return jsonify({'ok': ok})
 
 
@@ -134,9 +145,11 @@ def api_admin_update_user(user_id):
 @admin_required
 @csrf_protect
 def api_admin_delete_user(user_id):
-    ok = sb_delete('users', 'id', user_id)
+    # Suppression logique uniquement : les données financières sont conservées.
+    ok = sb_patch('users', 'id', user_id, {'is_active': False, 'deleted_at': datetime.utcnow().isoformat()})
     if ok:
-        log_admin_action('user_delete', {'target_user_id': user_id})
+        sb_patch('api_keys', 'user_id', user_id, {'active': False})
+        log_admin_action('user_deactivate', {'target_user_id': user_id})
     return jsonify({'ok': ok})
 
 

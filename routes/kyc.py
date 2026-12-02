@@ -41,6 +41,11 @@ def _upload_kyc_file(file, allowed_ext, max_bytes, subfolder):
 @csrf_protect
 @limiter.limit('3 per hour')
 def api_kyc_submit():
+    current = get_current_user()
+    if current and current.get('kyc_status') == 'verified':
+        return jsonify({'ok': False, 'error': 'Identité déjà vérifiée'}), 409
+    if current and current.get('kyc_status') == 'pending':
+        return jsonify({'ok': False, 'error': 'Une vérification est déjà en cours'}), 409
     full_name = (request.form.get('full_name') or '').strip()[:200]
     id_type = (request.form.get('id_type') or '').strip()
     id_number = (request.form.get('id_number') or '').strip()[:60]

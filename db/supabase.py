@@ -1,4 +1,5 @@
 import logging
+import re
 import unicodedata
 from urllib.parse import quote
 import requests
@@ -72,6 +73,7 @@ ALLOWED_FILTER_COLUMNS = {
 
     # Divers
     'source', 'created_at', 'updated_at', 'deleted_at', 'guard_field',
+    'feature_key', 'idempotency_key',
     'country_code', 'last4', 'name', 'role', 'company', 'firstname', 'lastname',
 
     # Récompenses FP
@@ -331,3 +333,74 @@ def sb_storage_public_url(bucket, path):
         raise ValueError("kyc-documents ne doit jamais être exposé via une URL publique")
     path = _safe_storage_path(bucket, path)
     return f'{config.SUPABASE_URL}/storage/v1/object/public/{bucket}/{path}'
+
+
+# ── Erreurs typées (fail-closed : aucune erreur n'est silencieuse ici) ──
+class DbError(Exception):
+    pass
+
+
+class RpcError(Exception):
+    def __init__(self, code, status=None):
+        super().__init__(code)
+        self.code = code
+        self.status = status
+
+
+def sb_get_strict(table, query=''):
+    """Comme sb_get, mais lève DbError au lieu de renvoyer []. À utiliser partout
+    où une réponse vide masquerait une panne (contrôles d'accès, fonds)."""
+    try:
+        r = requests.get(f'{config.SUPABASE_URL}/rest/v1/{table}?{query}',
+                         headers=SUPA_HEADERS, timeout=DEFAULT_TIMEOUT)
+    except requests.RequestException as e:
+        raise DbError(f'réseau: {type(e).__name__}')
+    if not r.ok:
+        raise DbError(f'status {r.status_code}')
+    try:
+        data = r.json()
+    except ValueError:
+        raise DbError('json invalide')
+    if not isinstance(data, list):
+        raise DbError('forme inattendue')
+    return data
+
+
+def sb_rpc(fn, args):
+    """Appelle une fonction SQL. Une exception SQL RAISE 'code' remonte en RpcError(code)."""
+    if not re.fullmatch(r'[a-z_][a-z0-9_]{2,60}', fn or ''):
+        raise ValueError('nom de fonction invalide')
+    try:
+        r = requests.post(f'{config.SUPABASE_URL}/rest/v1/rpc/{fn}', headers=SUPA_HEADERS,
+                          json=args, timeout=DEFAULT_TIMEOUT)
+    except requests.RequestException as e:
+        logger.error(f"[sb_rpc] {fn} réseau: {type(e).__name__}")
+        raise RpcError('unavailable')
+    if r.ok:
+        try:
+            return r.json()
+        except ValueError:
+            raise RpcError('invalid_response', r.status_code)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    msg = (body.get('message') or '').strip() if isinstance(body, dict) else ''
+    code = msg if re.fullmatch(r'[a-z_]{3,60}', msg) else f'http_{r.status_code}'
+    logger.error(f"[sb_rpc] {fn} a échoué: {code}")
+    raise RpcError(code, r.status_code)
+
+
+def sb_upsert(table, rows, on_conflict):
+    headers = dict(SUPA_HEADERS)
+    headers['Prefer'] = 'resolution=merge-duplicates,return=representation'
+    try:
+        r = requests.post(f'{config.SUPABASE_URL}/rest/v1/{table}?on_conflict={quote(on_conflict, safe=",")}',
+                          headers=headers, json=rows, timeout=DEFAULT_TIMEOUT)
+        if r.ok:
+            return r.json()
+        logger.error(f"[sb_upsert] {table} failed: status={r.status_code}")
+        return {'_error': True, '_status': r.status_code}
+    except requests.RequestException as e:
+        logger.error(f"[sb_upsert] {table} error: {e}")
+        return {'_error': True, '_status': 0}

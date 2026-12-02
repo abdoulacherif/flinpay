@@ -1,4 +1,6 @@
 import logging
+import math
+import re
 import threading
 import time
 import uuid as uuid_lib
@@ -190,12 +192,14 @@ def list_services(country_code_alpha2: str, currency: str = None):
 def find_service(country_code_alpha2: str, operator_key: str, for_operation: str = 'collect'):
     services = list_services(country_code_alpha2)
     need_flag = 'is_can_collect' if for_operation == 'collect' else 'is_can_disburse'
-    operator_key = (operator_key or '').lower()
+    op = (operator_key or '').strip().lower().split('_')[0]
+    if not op:
+        return None  # fail-closed : jamais de routage vers un opérateur par défaut
     for s in services:
         code = (s.get('code') or '').lower()
-        if operator_key and operator_key not in code:
-            continue
-        if s.get(need_flag, True):
+        if code != op and code.split('_')[0] != op:
+            continue  # correspondance exacte, jamais par sous-chaîne
+        if s.get(need_flag) is True:
             return s
     return None
 
@@ -218,12 +222,14 @@ def get_fee_quote(service_id: int, amount: float, currency: str):
 
 
 def compute_customer_charge(base_amount: float, service_id: int, currency: str):
+    # Fail-closed : sans devis de frais fiable, aucun encaissement n'est lancé.
+    quote = get_fee_quote(service_id, base_amount, currency)
     try:
-        quote = get_fee_quote(service_id, base_amount, currency)
-        fee = float(quote.get('feeAmount') or 0)
-    except GatewayError as e:
-        logger.warning(f"[gateway] devis de frais indisponible: {e}")
-        fee = 0.0
+        fee = float(quote.get('feeAmount'))
+    except (TypeError, ValueError, AttributeError):
+        raise GatewayError("Devis de frais invalide")
+    if not math.isfinite(fee) or fee < 0:
+        raise GatewayError("Devis de frais invalide")
 
     if config.GATEWAY_FEES_DEDUCTED_FROM_MERCHANT:
         customer_charge = round(base_amount + fee, 2)
@@ -256,8 +262,19 @@ def collection_status(transaction_reference):
     return _gateway_request('POST', '/collection/status', json_body={'transaction_reference': transaction_reference})
 
 
-def collect_payment(*, base_amount, currency, service, customer_wallet, description, invoice_reference, otp=None):
-    customer_charge, provider_fee, base_amount = compute_customer_charge(base_amount, service['id'], currency)
+def collect_payment(*, base_amount, currency, service, customer_wallet, description, invoice_reference,
+                    transaction_uuid, otp=None):
+    """transaction_uuid = clé d'idempotence fournie par l'appelant, persistée AVANT l'appel.
+    Un retry avec la même valeur ne crée jamais un second encaissement."""
+    if not transaction_uuid or not re.fullmatch(r'[A-Za-z0-9_\-]{8,64}', str(transaction_uuid)):
+        return {'ok': False, 'error': 'Référence de transaction invalide'}
+    if not isinstance(base_amount, (int, float)) or not math.isfinite(base_amount) or base_amount <= 0:
+        return {'ok': False, 'error': 'Montant invalide'}
+    try:
+        customer_charge, provider_fee, base_amount = compute_customer_charge(base_amount, service['id'], currency)
+    except GatewayError as e:
+        logger.warning(f"[gateway] frais indisponibles: {e}")
+        return {'ok': False, 'error': 'Frais indisponibles, réessayez dans un instant'}
     if customer_charge < config.GATEWAY_MIN_AMOUNT:
         return {'ok': False, 'error': f"Montant trop faible (minimum {config.GATEWAY_MIN_AMOUNT} {currency})"}
     if service.get('is_need_otp') and not otp:
@@ -267,6 +284,7 @@ def collect_payment(*, base_amount, currency, service, customer_wallet, descript
         intent = collection_intent(
             amount=customer_charge, currency=currency, provider_code=service['code'],
             customer_wallet=customer_wallet, description=description,
+            transaction_uuid=transaction_uuid,
         )
         tx_ref = intent.get('transaction_reference')
         if not tx_ref:
@@ -308,11 +326,12 @@ def disbursement_status(transaction_reference):
     return _gateway_request('POST', '/disbursement/status', json_body={'transaction_reference': transaction_reference})
 
 
-def send_payout(*, amount, currency, service, customer_wallet, description, invoice_reference):
+def send_payout(*, amount, currency, service, customer_wallet, description, invoice_reference, transaction_uuid):
     try:
         intent = disbursement_intent(
             amount=amount, currency=currency, provider_code=service['code'],
             customer_wallet=customer_wallet, description=description,
+            transaction_uuid=transaction_uuid,
         )
         tx_ref = intent.get('transaction_reference')
         fee = float(intent.get('fee') or 0)
@@ -340,16 +359,24 @@ def subscription_create(*, customer_email, customer_phone, amount, currency, fre
     return _gateway_request('POST', '/merchand/billing/subscribe', json_body=body, extra_headers=headers)
 
 
+def _seg(value):
+    """Valide un identifiant avant de l'insérer dans un chemin d'URL."""
+    s = str(value or '')
+    if not re.fullmatch(r'[A-Za-z0-9_\-]{1,120}', s):
+        raise GatewayError('Référence invalide')
+    return s
+
+
 def subscription_detail(reference):
-    return _gateway_request('GET', f'/merchand/billing/subscriptions/detail/{reference}', params={'for': 'merchant'})
+    return _gateway_request('GET', f'/merchand/billing/subscriptions/detail/{_seg(reference)}', params={'for': 'merchant'})
 
 
 def subscription_cancel(reference, reason=None):
-    return _gateway_request('POST', f'/merchand/billing/subscriptions/cancel/{reference}', json_body={'reason': reason} if reason else {})
+    return _gateway_request('POST', f'/merchand/billing/subscriptions/cancel/{_seg(reference)}', json_body={'reason': reason} if reason else {})
 
 
 def subscription_payments(reference):
-    return _gateway_request('GET', f'/merchand/billing/subscriptions/payments/{reference}')
+    return _gateway_request('GET', f'/merchand/billing/subscriptions/payments/{_seg(reference)}')
 
 
 def verify_phone_number(wallet: str, country_code_alpha2: str):

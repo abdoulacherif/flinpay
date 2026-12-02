@@ -73,34 +73,14 @@ def get_balance_for_currency(user: dict, currency: str) -> float:
 
 
 def credit_user_balance(user_id: str, currency: str, amount: float):
-    try:
-        user = sb_get_one('users', 'id', user_id)
-        if not user:
-            return False
-        balances = _read_balances_raw(user)
-        current = float(balances.get(currency) or 0)
-        balances[currency] = round(current + float(amount), 2)
-        return sb_patch('users', 'id', user_id, {'balances': balances})
-    except Exception as e:
-        logger.error(f"[credit_user_balance] {e}")
-        return False
+    """DÉSACTIVÉ : un crédit non atomique (lecture puis écriture) est interdit.
+    Utiliser services.money (fonctions SQL transactionnelles)."""
+    raise RuntimeError("credit_user_balance est interdit : utiliser services.money")
 
 
 def debit_user_balance(user_id: str, currency: str, amount: float):
-    try:
-        user = sb_get_one('users', 'id', user_id)
-        if not user:
-            return False
-        balances = _read_balances_raw(user)
-        current = float(balances.get(currency) or 0)
-        new_val = round(current - float(amount), 2)
-        if new_val < 0:
-            new_val = 0
-        balances[currency] = new_val
-        return sb_patch('users', 'id', user_id, {'balances': balances})
-    except Exception as e:
-        logger.error(f"[debit_user_balance] {e}")
-        return False
+    """DÉSACTIVÉ : voir credit_user_balance."""
+    raise RuntimeError("debit_user_balance est interdit : utiliser services.money")
 
 
 # ── Quotas mensuels ─────────────────────────────────
@@ -114,7 +94,7 @@ def get_monthly_transaction_count(user_id: str) -> int:
         return len(rows)
     except Exception as e:
         logger.error(f"[get_monthly_transaction_count] {e}")
-        return 0
+        raise
 
 
 def check_quota(user_id: str) -> tuple:
@@ -131,7 +111,7 @@ def check_quota(user_id: str) -> tuple:
         return True, None
     except Exception as e:
         logger.error(f"[check_quota] {e}")
-        return True, None
+        return False, 'Vérification du quota indisponible, réessayez'  # fail-closed
 
 
 # ── Marges (liens de paiement / API) ────────────────

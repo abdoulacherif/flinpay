@@ -48,6 +48,8 @@ class Config:
     GATEWAY_CLIENT_SECRET = _require('GATEWAY_CLIENT_SECRET')
     GATEWAY_MERCHANT_API_KEY = _optional('GATEWAY_MERCHANT_API_KEY')
     GATEWAY_WEBHOOK_TOKEN = _optional('GATEWAY_WEBHOOK_TOKEN')
+    if IS_PRODUCTION and not GATEWAY_WEBHOOK_TOKEN:
+        raise RuntimeError("GATEWAY_WEBHOOK_TOKEN est requis en production")
 
     GATEWAY_ENVIRONMENT = _optional('GATEWAY_ENVIRONMENT', '').lower().strip()
     if IS_PRODUCTION:

@@ -1,117 +1,176 @@
-"""
-services/webhooks.py — notifie les marchands (URL qu'ILS ont configurée) des
-événements de paiement.
+"""services/webhooks.py — notifications marchands sécurisées.
 
-RISQUE DE SÉCURITÉ — SSRF (Server-Side Request Forgery)
------------------------------------------------------------
-`api_create_webhook` (dans les routes, à venir) permet à n'importe quel
-marchand de saisir librement une URL. Ce module fait ensuite, depuis le
-serveur Flinpay lui-même, une requête HTTP sortante vers cette URL à chaque
-paiement. Sans protection, un marchand malveillant pourrait enregistrer comme
-"webhook" une adresse interne :
-  - http://169.254.169.254/... (métadonnées cloud — AWS/GCP/Azure — qui
-    exposent souvent des identifiants)
-  - http://localhost:xxxx ou http://127.0.0.1:xxxx (services internes)
-  - une IP privée (10.x, 172.16-31.x, 192.168.x) du réseau interne de l'hébergeur
-et se servir du serveur Flinpay comme relais pour sonder ou attaquer
-l'infrastructure interne. `_is_safe_webhook_url()` bloque ces cibles avant
-tout envoi. Cette même vérification doit être appliquée à la création/mise à
-jour d'un webhook (routes/keys_webhooks.py), pas seulement à l'envoi, pour
-rejeter l'URL dès la saisie plutôt que de la stocker puis de l'ignorer en
-silence à chaque tentative d'envoi.
+Garanties :
+  - SSRF : l'hôte est résolu UNE fois, toutes les IP doivent être globales
+    (ipaddress.is_global), puis la connexion est FIGÉE sur cette IP. Le nom
+    d'origine reste utilisé pour le SNI, l'en-tête Host et la vérification du
+    certificat : pas de DNS rebinding possible entre contrôle et envoi.
+  - https uniquement, sans identifiants dans l'URL, pas de redirection suivie.
+  - Signature HMAC-SHA256 par webhook : X-Flinpay-Signature = v1=HMAC(secret,
+    "<timestamp>.<corps brut>"). Le marchand doit rejeter tout timestamp
+    différant de plus de 5 minutes.
+  - Payload en liste blanche : aucune donnée personnelle du payeur.
 """
+import hashlib
+import hmac
 import ipaddress
+import json
 import logging
 import socket
-from urllib.parse import urlparse
+import time
+from urllib.parse import urlparse, urlunparse
 
 import requests
+import urllib3
+from requests.adapters import HTTPAdapter
+from urllib3.poolmanager import PoolManager
 
 logger = logging.getLogger('flinpay.webhooks')
 
 WEBHOOK_TIMEOUT = 8
-_BLOCKED_HOSTNAMES = {'localhost', 'metadata.google.internal'}
+_BLOCKED_HOSTNAMES = {'localhost', 'metadata.google.internal', 'metadata'}
+PAYLOAD_FIELDS = ('token', 'order_id', 'amount', 'currency', 'status', 'country',
+                  'environment', 'created_at', 'paid_at')
 
 
-def _is_safe_webhook_url(url: str) -> bool:
-    """Retourne False si l'URL ne doit PAS recevoir de requête sortante du
-    serveur (schéma non http(s), hôte manquant, ou résolution vers une IP
-    privée/loopback/link-local/multicast)."""
+class UnsafeTargetError(Exception):
+    pass
+
+
+def _resolve_public(url):
+    """(hôte, IP, port) si la cible est publique, sinon None."""
     try:
         parsed = urlparse(url)
-    except ValueError:
-        return False
-
-    if parsed.scheme not in ('http', 'https'):
-        return False
-    hostname = (parsed.hostname or '').lower()
-    if not hostname or hostname in _BLOCKED_HOSTNAMES:
-        return False
-
-    try:
-        # Résout le nom d'hôte pour vérifier l'IP RÉELLEMENT contactée — un
-        # attaquant pourrait sinon utiliser un nom de domaine public dont le
-        # DNS pointe vers une IP interne (DNS rebinding).
-        addr_info = socket.getaddrinfo(hostname, None)
-    except socket.gaierror:
-        return False
-
-    for info in addr_info:
-        ip_str = info[4][0]
+        if parsed.scheme != 'https' or parsed.username or parsed.password:
+            return None
+        host = (parsed.hostname or '').lower().rstrip('.')
+        if not host or host in _BLOCKED_HOSTNAMES or host.endswith(('.internal', '.local')):
+            return None
+        port = parsed.port or 443
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (ValueError, OSError, UnicodeError):
+        return None
+    addresses = []
+    for info in infos:
         try:
-            ip = ipaddress.ip_address(ip_str)
+            ip = ipaddress.ip_address(info[4][0].split('%')[0])
         except ValueError:
-            return False
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
-            return False
-
-    return True
-
-
-# Alias public : _is_safe_webhook_url reste utilisable en interne à ce module,
-# mais les autres modules (ex: routes/keys_webhooks.py, pour valider une URL
-# dès la création du webhook plutôt qu'au moment de l'envoi) doivent importer
-# cette version sans le underscore.
-is_safe_webhook_url = _is_safe_webhook_url
+            return None
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            return None
+        addresses.append(str(ip))
+    if not addresses:
+        return None
+    return host, addresses[0], port
 
 
-def dispatch_merchant_webhooks(user_id, event, payload):
-    """Best-effort, non bloquant : un webhook marchand qui échoue ne doit
-    jamais empêcher le traitement du paiement lui-même."""
-    from db.supabase import sb_get_eq  # import différé pour éviter tout cycle avec db/
+def is_safe_webhook_url(url: str) -> bool:
+    return _resolve_public(url) is not None
+
+
+def _make_pinned_pool(hostname):
+    class _PinnedHTTPSPool(urllib3.HTTPSConnectionPool):
+        def _prepare_conn(self, conn):
+            conn.server_hostname = hostname  # SNI et vérification sur le nom d'origine
+            return super()._prepare_conn(conn)
+    return _PinnedHTTPSPool
+
+
+class _PinnedAdapter(HTTPAdapter):
+    def __init__(self, hostname, ca_bundle=None, **kwargs):
+        self._hostname = hostname
+        self._pool_cls = _make_pinned_pool(hostname)
+        self._ca_bundle = ca_bundle
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs['assert_hostname'] = self._hostname
+        self.poolmanager = PoolManager(num_pools=connections, maxsize=maxsize,
+                                       block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            'http': urllib3.HTTPConnectionPool,
+            'https': self._pool_cls,
+        }
+
+
+def _post_pinned(url, body: bytes, headers: dict, ca_bundle=None):
+    target = _resolve_public(url)
+    if not target:
+        raise UnsafeTargetError('cible non autorisée')
+    host, ip, port = target
+    parsed = urlparse(url)
+    ip_netloc = f'[{ip}]:{port}' if ':' in ip else f'{ip}:{port}'
+    pinned_url = urlunparse(parsed._replace(netloc=ip_netloc))
+    host_header = host if port == 443 else f'{host}:{port}'
+
+    session = requests.Session()
+    session.trust_env = False  # aucun proxy d'environnement ne doit contourner l'épinglage
+    session.mount('https://', _PinnedAdapter(host, ca_bundle=ca_bundle))
+    try:
+        return session.post(
+            pinned_url, data=body,
+            headers={**headers, 'Host': host_header},
+            timeout=WEBHOOK_TIMEOUT, allow_redirects=False,
+            verify=ca_bundle or True,
+        )
+    finally:
+        session.close()
+
+
+def compute_signature(secret: str, timestamp: str, body: bytes) -> str:
+    return hmac.new(secret.encode('utf-8'), timestamp.encode('utf-8') + b'.' + body,
+                    hashlib.sha256).hexdigest()
+
+
+def _build(event: str, data: dict, secret: str):
+    ts = str(int(time.time()))
+    body = json.dumps({'event': event, 'data': data, 'created': ts},
+                      separators=(',', ':'), sort_keys=True, default=str).encode('utf-8')
+    headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Flinpay-Webhooks/1',
+        'X-Flinpay-Event': event,
+        'X-Flinpay-Timestamp': ts,
+        'X-Flinpay-Signature': 'v1=' + compute_signature(secret, ts, body),
+    }
+    return body, headers
+
+
+def _minimal(tx: dict) -> dict:
+    return {k: tx.get(k) for k in PAYLOAD_FIELDS}
+
+
+def dispatch_merchant_webhooks(user_id, event: str, tx: dict) -> None:
+    """Best-effort : un échec d'envoi ne doit jamais annuler un paiement."""
+    from db.supabase import sb_get_eq
     hooks = sb_get_eq('webhooks', 'user_id', user_id, extra_query='active=eq.true')
+    payload = _minimal(tx)
     for h in hooks:
         if event not in (h.get('events') or []):
             continue
-        url = h.get('url', '')
-        if not _is_safe_webhook_url(url):
-            logger.warning(f"[dispatch_merchant_webhooks] URL bloquée (cible interne/non autorisée) pour user={user_id}")
+        secret = h.get('secret')
+        if not secret:
+            logger.warning(f"[webhooks] webhook sans secret ignoré user={user_id}")
             continue
+        body, headers = _build(event, payload, secret)
         try:
-            requests.post(
-                url, json={'event': event, 'data': payload},
-                timeout=WEBHOOK_TIMEOUT,
-                allow_redirects=False,  # empêche un contournement par redirection
-                                        # (URL publique au moment de la création,
-                                        # qui redirige ensuite vers une cible interne)
-            )
+            _post_pinned(h.get('url', ''), body, headers)
+        except UnsafeTargetError:
+            logger.warning(f"[webhooks] cible bloquée pour user={user_id}")
         except requests.RequestException as e:
-            logger.info(f"[dispatch_merchant_webhooks] échec d'envoi pour user={user_id}: {e}")
+            logger.info(f"[webhooks] échec d'envoi user={user_id}: {type(e).__name__}")
 
 
-def test_merchant_webhook(url: str):
-    """Utilisé par la route 'tester ce webhook' — mêmes protections SSRF que
-    l'envoi réel."""
-    if not _is_safe_webhook_url(url):
-        return {'ok': False, 'error': "Cette URL n'est pas autorisée (cible interne ou schéma non supporté)"}
+def test_merchant_webhook(url: str, secret: str, _ca_bundle=None) -> dict:
+    if not secret:
+        return {'ok': False, 'error': "Secret manquant : recréez ce webhook"}
+    body, headers = _build('test', {'message': 'Ceci est un test envoyé depuis Flinpay'}, secret)
     try:
-        r = requests.post(
-            url,
-            json={'event': 'test', 'data': {'message': 'Ceci est un test envoyé depuis Flinpay'}},
-            timeout=WEBHOOK_TIMEOUT,
-            allow_redirects=False,
-        )
-        return {'ok': True, 'status_code': r.status_code}
-    except requests.RequestException as e:
-        return {'ok': False, 'error': str(e)}
+        r = _post_pinned(url, body, headers, ca_bundle=_ca_bundle)
+    except UnsafeTargetError:
+        return {'ok': False, 'error': "Cette URL n'est pas autorisée"}
+    except requests.RequestException:
+        return {'ok': False, 'error': 'Destination injoignable'}
+    return {'ok': True, 'status_code': r.status_code}

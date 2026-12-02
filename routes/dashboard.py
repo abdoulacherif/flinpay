@@ -10,10 +10,12 @@ from extensions import limiter
 from db.supabase import sb_patch, sb_patch_multi, sb_get_eq
 from services.auth import user_required, get_current_user, csrf_protect
 from services.billing import (
-    get_balance_for_currency, credit_user_balance, debit_user_balance,
+    get_balance_for_currency,
     amount_with_markup, get_subscription_price, ensure_referral_code,
 )
 from services.restrictions import is_login_blocked
+import math
+from services.money import MoneyError, convert_balance
 from services.activity_log import log_user_activity
 from services import gateway
 from services import fx
@@ -63,10 +65,13 @@ def api_change_password():
         return jsonify({'ok': False, 'error': 'Mot de passe actuel incorrect'}), 401
 
     new_hash = bcrypt.hashpw(data['new_password'].encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-    ok = sb_patch('users', 'id', request.user_id, {'password_hash': new_hash})
+    # Changement de mot de passe : toutes les sessions existantes sont révoquées.
+    new_version = int(user.get('session_version') or 0) + 1
+    ok = sb_patch('users', 'id', request.user_id, {'password_hash': new_hash, 'session_version': new_version})
     if not ok:
         return jsonify({'ok': False, 'error': 'Erreur lors de la mise à jour'}), 500
-    return jsonify({'ok': True, 'message': 'Mot de passe mis à jour'})
+    log_user_activity(request.user_id, 'password_changed', {})
+    return jsonify({'ok': True, 'message': 'Mot de passe mis à jour. Reconnectez-vous.'})
 
 @dashboard_bp.route('/api/account', methods=['DELETE'])
 @user_required
@@ -91,6 +96,10 @@ def api_delete_account():
         return jsonify({'ok': False, 'error': 'Erreur lors de la suppression du compte'}), 500
         
     resp = make_response(jsonify({'ok': True}))
+    # Révocation : clés API désactivées, sessions invalidées, cookies effacés.
+    sb_patch('api_keys', 'user_id', request.user_id, {'active': False})
+    sb_patch('users', 'id', request.user_id, {'session_version': int(user.get('session_version') or 0) + 1})
+    resp.delete_cookie('fp_user_token')
     resp.delete_cookie('__Host-fp_session')
     resp.delete_cookie('fp_csrf_token')
     return resp
@@ -141,22 +150,24 @@ def api_convert_balance():
     if amount <= 0:
         return jsonify({'ok': False, 'error': 'Montant invalide'}), 400
 
-    user = get_current_user()
-    available = get_balance_for_currency(user, from_currency)
-    if amount > available:
-        return jsonify({'ok': False, 'error': f'Solde insuffisant (disponible : {available:,.0f})'}), 400
+    if not math.isfinite(amount) or amount <= 0:
+        return jsonify({'ok': False, 'error': 'Montant invalide'}), 400
 
     fee = round(amount * config.CONVERSION_FEE_PERCENT / 100, 2)
     amount_after_fee = round(amount - fee, 2)
     converted_amount = fx.convert(amount_after_fee, from_currency, to_currency)
     if converted_amount is None:
-        return jsonify({'ok': False, 'error': f'Conversion non disponible'}), 400
+        return jsonify({'ok': False, 'error': 'Conversion non disponible'}), 400
 
-    # ATTENTION : Idéalement, ces deux opérations doivent être dans une seule transaction SQL atomique.
-    # Avec PostgREST, si le serveur crash entre les deux, l'argent est perdu.
-    debit_user_balance(request.user_id, from_currency, amount)
-    credit_user_balance(request.user_id, to_currency, converted_amount)
-    
+    # Débit et crédit dans UNE transaction SQL : soit les deux, soit aucun.
+    try:
+        convert_balance(request.user_id, from_currency, to_currency, amount, converted_amount)
+    except MoneyError as e:
+        if e.code == 'insufficient_balance':
+            available = get_balance_for_currency(get_current_user(), from_currency)
+            return jsonify({'ok': False, 'error': f'Solde insuffisant (disponible : {available:,.0f})'}), 400
+        return jsonify({'ok': False, 'error': 'Conversion impossible'}), 500
+
     log_user_activity(request.user_id, 'balance_converted', {
         'from_currency': from_currency, 'to_currency': to_currency, 'amount': amount
     })
@@ -177,6 +188,8 @@ def api_billing_subscribe():
         return jsonify({'ok': False, 'error': 'Ce compte est actuellement restreint'}), 403
     if user.get('plan') == 'pro':
         return jsonify({'ok': False, 'error': 'Vous êtes déjà abonné au plan Pro'}), 400
+    if user.get('pending_upgrade_checkout_id'):
+        return jsonify({'ok': False, 'error': 'Un abonnement est déjà en attente de confirmation'}), 409
 
     data = request.get_json() or {}
     phone = (data.get('phone') or user.get('phone') or '').strip()

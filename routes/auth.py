@@ -10,7 +10,7 @@ from flask import Blueprint, request, jsonify, redirect, url_for, make_response,
 
 from config import config
 from extensions import limiter, get_client_ip
-from db.supabase import sb_get_eq, sb_get_one, sb_post, sb_patch
+from db.supabase import sb_get_eq, sb_get_one, sb_post, sb_patch, sb_rpc, RpcError
 from services.auth import (
     generate_pending_2fa_token, verify_token, _login_success_response,
     is_locked_out, register_failed_login, reset_failed_login,
@@ -19,6 +19,7 @@ from services.auth import (
 )
 from services.restrictions import is_login_blocked, login_block_message
 from services.activity_log import log_user_activity
+from services.totp import clean_code, verify_totp
 from services.billing import get_user_by_id, get_balances, get_monthly_transaction_count
 from services.email import (
     send_verification_email, send_login_magic_link_email, send_password_reset_email,
@@ -45,65 +46,65 @@ def _is_expired(value) -> bool:
     return dt is None or dt < datetime.utcnow()
 
 
+def _consume_totp_step(user_id, step) -> bool:
+    """Enregistre le pas TOTP utilisé ; False si déjà consommé (rejeu)."""
+    try:
+        return bool(sb_rpc('consume_totp_step', {'p_user_id': user_id, 'p_step': step}))
+    except RpcError:
+        return False
+
+
+def _finish_login(user, via):
+    """POINT D'ENTRÉE UNIQUE de création de session. Toutes les règles de compte
+    s'appliquent ici, quel que soit le chemin (mot de passe, lien magique, 2FA)."""
+    if not user.get('is_active', True):
+        return jsonify({'ok': False, 'error': 'Identifiants incorrects'}), 401
+    if is_login_blocked(user):
+        log_user_activity(user['id'], 'login_blocked', {'level': user.get('restriction_level'), 'via': via})
+        return jsonify({'ok': False, 'error': login_block_message(user)}), 403
+    if not user.get('email_verified', False):
+        return jsonify({'ok': False, 'error': "Vérifiez votre adresse email avant de vous connecter.",
+                        'email_unverified': True}), 403
+    if user.get('totp_enabled') and via != '2fa':
+        return jsonify({'ok': True, 'requires_2fa': True,
+                        'pending_token': generate_pending_2fa_token(user['id'])})
+    log_user_activity(user['id'], 'login_success', {'via': via})
+    return _login_success_response(user)
+
+
 # ── Login ────────────────────────────────────────────
 @auth_bp.route('/api/login', methods=['POST'])
 @limiter.limit('5 per minute')
 def api_login():
-    data = request.get_json()
-    if not data or not data.get('email') or not data.get('password'):
+    data = request.get_json(silent=True) or {}
+    email = str(data.get('email') or '').strip().lower()
+    password = data.get('password') or ''
+    if not email or not password:
         return jsonify({'ok': False, 'error': 'Email et mot de passe requis'}), 400
-
-    email = data['email'].strip().lower()
-    password = data['password']
 
     user = sb_get_one('users', 'email', email)
     if not user:
-        # Anti-timing : on fait quand même un checkpw contre un hash factice
-        bcrypt.checkpw(password.encode('utf-8'), DUMMY_HASH.encode('utf-8'))
+        bcrypt.checkpw(password.encode('utf-8'), DUMMY_HASH.encode('utf-8'))  # anti-timing
         return jsonify({'ok': False, 'error': 'Identifiants incorrects'}), 401
-
     if is_locked_out(user):
-        return jsonify({
-            'ok': False,
-            'error': f'Trop de tentatives. Réessayez dans {config.LOGIN_LOCKOUT_MINUTES} minutes.'
-        }), 429
-
+        return jsonify({'ok': False,
+                        'error': f'Trop de tentatives. Réessayez dans {config.LOGIN_LOCKOUT_MINUTES} minutes.'}), 429
     if not bcrypt.checkpw(password.encode('utf-8'), user['password_hash'].encode('utf-8')):
         register_failed_login(user)
         log_user_activity(user['id'], 'login_failed', {'reason': 'wrong_password'})
         return jsonify({'ok': False, 'error': 'Identifiants incorrects'}), 401
 
-    if not user.get('is_active', True):
-        return jsonify({'ok': False, 'error': 'Identifiants incorrects'}), 401
-
-    if is_login_blocked(user):
-        log_user_activity(user['id'], 'login_blocked', {'level': user.get('restriction_level')})
-        return jsonify({'ok': False, 'error': login_block_message(user)}), 403
-
-    if not user.get('email_verified', False):
-        return jsonify({
-            'ok': False,
-            'error': "Vérifiez votre adresse email avant de vous connecter.",
-            'email_unverified': True
-        }), 403
-
     reset_failed_login(user['id'])
-
-    if user.get('totp_enabled'):
-        pending_token = generate_pending_2fa_token(user['id'])
-        return jsonify({'ok': True, 'requires_2fa': True, 'pending_token': pending_token})
-
-    log_user_activity(user['id'], 'login_success', {})
-    return _login_success_response(user)
+    return _finish_login(user, 'password')
 
 
 @auth_bp.route('/api/login/2fa', methods=['POST'])
 @limiter.limit('5 per minute')
 def api_login_2fa():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     pending_token = (data.get('pending_token') or '').strip()
-    code = (data.get('code') or '').strip()
-    if not pending_token or not code:
+    code = clean_code(data.get('code'))
+    if not pending_token or len(code) != 6:
         return jsonify({'ok': False, 'error': 'Code requis'}), 400
 
     payload = verify_token(pending_token)
@@ -112,55 +113,49 @@ def api_login_2fa():
 
     user = get_user_by_id(payload.get('sub'))
     if not user or not user.get('totp_enabled') or not user.get('totp_secret'):
-        return jsonify({'ok': False, 'error': "2FA non configurée"}), 400
-
+        return jsonify({'ok': False, 'error': '2FA non configurée'}), 400
     if is_locked_out(user):
         return jsonify({'ok': False, 'error': 'Trop de tentatives.'}), 429
 
-    totp = pyotp.TOTP((user.get('totp_secret') or '').strip())
-    if not totp.verify(code.replace(' ', ''), valid_window=2):
+    step = verify_totp(user['totp_secret'], code, user.get('totp_last_step'))
+    if step is None or not _consume_totp_step(user['id'], step):
         register_failed_login(user)
         log_user_activity(user['id'], 'login_failed', {'reason': 'wrong_totp'})
         return jsonify({'ok': False, 'error': 'Code invalide'}), 401
 
     reset_failed_login(user['id'])
-    log_user_activity(user['id'], 'login_success', {'via': '2fa'})
-    return _login_success_response(user)
+    return _finish_login(user, '2fa')
 
 
 # ── Magic link (login par email) ─────────────────────
 @auth_bp.route('/api/login/email-link', methods=['POST'])
 @limiter.limit('3 per 15 minutes')
 def api_login_email_link():
-    data = request.get_json() or {}
-    email = (data.get('email') or '').strip().lower()
+    data = request.get_json(silent=True) or {}
+    email = str(data.get('email') or '').strip().lower()
     password = data.get('password') or ''
+    generic = jsonify({'ok': True, 'message': 'Si un compte correspond, un lien a été envoyé.'})
 
-    user = sb_get_one('users', 'email', email)
-    if not user:
+    user = sb_get_one('users', 'email', email) if email else None
+    if not user or not password:
         bcrypt.checkpw(b'dummy', DUMMY_HASH.encode())
-        return jsonify({'ok': True, 'message': 'Si un compte correspond, un lien a été envoyé.'})
-
+        return generic
+    if is_locked_out(user):
+        return generic
     if not bcrypt.checkpw(password.encode('utf-8'), user['password_hash'].encode('utf-8')):
-        return jsonify({'ok': True, 'message': 'Si un compte correspond, un lien a été envoyé.'})
-
+        register_failed_login(user)  # le verrou par compte s'applique aussi ici
+        return generic
+    if not user.get('is_active', True) or is_login_blocked(user) or not user.get('email_verified', False):
+        return generic
     if not user.get('email_link_enabled', False):
-        return jsonify({
-            'ok': False,
-            'error': "Cette fonctionnalité n'est pas activée sur votre compte."
-        }), 403
+        return jsonify({'ok': False, 'error': "Cette fonctionnalité n'est pas activée sur votre compte."}), 403
 
     raw_token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-    expires_at = (datetime.utcnow() + timedelta(minutes=15)).isoformat()
-
     code = f"{secrets.randbelow(900000) + 100000}"
-    code_hash = hashlib.sha256(code.encode()).hexdigest()
-
     ok = sb_patch('users', 'id', user['id'], {
-        'login_link_token_hash': token_hash,
-        'login_link_code_hash': code_hash,
-        'login_link_expires_at': expires_at,
+        'login_link_token_hash': hashlib.sha256(raw_token.encode()).hexdigest(),
+        'login_link_code_hash': hashlib.sha256(code.encode()).hexdigest(),
+        'login_link_expires_at': (datetime.utcnow() + timedelta(minutes=15)).isoformat(),
     })
     if not ok:
         logger.warning(f"[email_link] db update failed for user={user['id']}")
@@ -172,44 +167,41 @@ def api_login_email_link():
     except Exception as e:
         logger.warning(f"[email_link] email send failed: {e}")
         return jsonify({'ok': False, 'error': "Impossible d'envoyer l'email. Réessayez."}), 500
-
     log_user_activity(user['id'], 'login_magic_link_sent', {})
-    return jsonify({'ok': True, 'message': 'Lien envoyé par email.'})
+    return generic
 
 
 @auth_bp.route('/api/login/verify-link', methods=['POST'])
 @limiter.limit('5 per minute')
 def api_login_verify_link():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     raw_token = (data.get('token') or '').strip()
-    code = (data.get('code') or '').strip()
-
-    if not raw_token or not code:
+    code = clean_code(data.get('code'))
+    if not raw_token or len(code) != 6:
         return jsonify({'ok': False, 'error': 'Données manquantes'}), 400
 
-    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-    user = sb_get_one('users', 'login_link_token_hash', token_hash)
-
+    user = sb_get_one('users', 'login_link_token_hash', hashlib.sha256(raw_token.encode()).hexdigest())
     if not user:
         return jsonify({'ok': False, 'error': 'Lien invalide ou déjà utilisé'}), 401
-
+    if is_locked_out(user):
+        return jsonify({'ok': False, 'error': 'Trop de tentatives.'}), 429
     if _is_expired(user.get('login_link_expires_at')):
         return jsonify({'ok': False, 'error': 'Lien expiré'}), 401
 
-    code_hash = hashlib.sha256(code.encode()).hexdigest()
     expected = user.get('login_link_code_hash') or ''
-    # Comparaison à temps constant
-    if not expected or not secrets.compare_digest(code_hash, expected):
+    if not expected or not secrets.compare_digest(hashlib.sha256(code.encode()).hexdigest(), expected):
+        register_failed_login(user)
+        if (user.get('login_attempts') or 0) + 1 >= 3:  # 3 erreurs : le lien est détruit
+            sb_patch('users', 'id', user['id'], {'login_link_token_hash': None,
+                                                 'login_link_code_hash': None, 'login_link_expires_at': None})
         return jsonify({'ok': False, 'error': 'Code invalide'}), 401
 
-    sb_patch('users', 'id', user['id'], {
-        'login_link_token_hash': None,
-        'login_link_code_hash': None,
-        'login_link_expires_at': None,
-    })
-
-    log_user_activity(user['id'], 'login_success', {'via': 'magic_link'})
-    return _login_success_response(user)
+    # Usage unique : le lien est consommé AVANT l'ouverture de session.
+    if not sb_patch('users', 'id', user['id'], {'login_link_token_hash': None,
+                                                'login_link_code_hash': None, 'login_link_expires_at': None}):
+        return jsonify({'ok': False, 'error': 'Erreur serveur. Réessayez.'}), 500
+    reset_failed_login(user['id'])
+    return _finish_login(user, 'magic_link')
 
 
 @auth_bp.route('/api/settings/toggle-email-link', methods=['POST'])
@@ -456,45 +448,42 @@ def api_reset_password(token):
 # ── 2FA ─────────────────────────────────────────────
 @auth_bp.route('/api/2fa/setup', methods=['POST'])
 @user_required
+@limiter.limit('5 per hour')
 def api_2fa_setup():
+    data = request.get_json(silent=True) or {}
+    password = data.get('password') or ''
     user = get_current_user()
     if user.get('totp_enabled'):
         return jsonify({'ok': False, 'error': 'Le 2FA est déjà activé'}), 400
+    # Mot de passe exigé : une session volée ne peut pas verrouiller le propriétaire.
+    if not password or not bcrypt.checkpw(password.encode('utf-8'), user['password_hash'].encode('utf-8')):
+        return jsonify({'ok': False, 'error': 'Mot de passe incorrect'}), 401
 
     secret = pyotp.random_base32()
-    ok = sb_patch('users', 'id', request.user_id, {
-        'totp_secret': secret,
-        'totp_enabled': False,
-    })
-    if not ok:
+    if not sb_patch('users', 'id', request.user_id, {'totp_secret': secret, 'totp_enabled': False, 'totp_last_step': None}):
         return jsonify({'ok': False, 'error': 'Erreur lors de la génération du secret'}), 500
-
-    otpauth_url = pyotp.totp.TOTP(secret).provisioning_uri(
-        name=user.get('email', ''), issuer_name='Flinpay'
-    )
+    otpauth_url = pyotp.TOTP(secret).provisioning_uri(name=user.get('email', ''), issuer_name='Flinpay')
     return jsonify({'ok': True, 'secret': secret, 'otpauth_url': otpauth_url})
 
 
 @auth_bp.route('/api/2fa/verify', methods=['POST'])
 @user_required
+@limiter.limit('10 per hour')
 def api_2fa_verify():
-    data = request.get_json() or {}
-    code = (data.get('code') or '').strip()
-    if not code:
-        return jsonify({'ok': False, 'error': 'Code requis'}), 400
-
+    data = request.get_json(silent=True) or {}
+    code = clean_code(data.get('code'))
     user = get_current_user()
-    secret = user.get('totp_secret')
-    if not secret:
+    if user.get('totp_enabled'):
+        return jsonify({'ok': False, 'error': 'Le 2FA est déjà activé'}), 400
+    if not user.get('totp_secret'):
         return jsonify({'ok': False, 'error': "Relancez l'activation."}), 400
 
-    totp = pyotp.TOTP((secret or '').strip())
-    if not totp.verify((code or '').replace(' ', ''), valid_window=2):
+    step = verify_totp(user['totp_secret'], code, user.get('totp_last_step'))
+    if step is None or not _consume_totp_step(request.user_id, step):
         return jsonify({'ok': False, 'error': 'Code invalide'}), 401
-
-    ok = sb_patch('users', 'id', request.user_id, {'totp_enabled': True})
-    if not ok:
+    if not sb_patch('users', 'id', request.user_id, {'totp_enabled': True}):
         return jsonify({'ok': False, 'error': "Erreur lors de l'activation"}), 500
+    log_user_activity(request.user_id, 'settings_updated', {'totp_enabled': True})
     return jsonify({'ok': True, 'message': '2FA activée'})
 
 
@@ -502,31 +491,29 @@ def api_2fa_verify():
 @user_required
 @limiter.limit('5 per hour')
 def api_2fa_disable():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     password = data.get('password') or ''
-    code = (data.get('code') or '').strip()
-    if not password or not code:
+    code = clean_code(data.get('code'))
+    if not password or len(code) != 6:
         return jsonify({'ok': False, 'error': 'Mot de passe et code requis'}), 400
 
     user = get_current_user()
+    if user.get('is_admin'):
+        return jsonify({'ok': False, 'error': 'La 2FA est obligatoire pour les comptes administrateurs'}), 403
     if not bcrypt.checkpw(password.encode('utf-8'), user['password_hash'].encode('utf-8')):
         return jsonify({'ok': False, 'error': 'Mot de passe incorrect'}), 401
-
-    secret = user.get('totp_secret')
-    if not secret or not user.get('totp_enabled'):
+    if not user.get('totp_enabled') or not user.get('totp_secret'):
         return jsonify({'ok': False, 'error': "Le 2FA n'est pas activé"}), 400
 
-    totp = pyotp.TOTP((secret or '').strip())
-    if not totp.verify((code or '').replace(' ', ''), valid_window=2):
+    step = verify_totp(user['totp_secret'], code, user.get('totp_last_step'))
+    if step is None or not _consume_totp_step(request.user_id, step):
         register_failed_login(user)
         return jsonify({'ok': False, 'error': 'Code invalide'}), 401
 
     new_version = int(user.get('session_version') or 0) + 1
-    ok = sb_patch('users', 'id', request.user_id, {
-        'totp_enabled': False,
-        'totp_secret': None,
-        'session_version': new_version,  # ← Invalide toutes les sessions
-    })
-    if not ok:
+    if not sb_patch('users', 'id', request.user_id, {
+        'totp_enabled': False, 'totp_secret': None, 'totp_last_step': None,
+        'session_version': new_version,
+    }):
         return jsonify({'ok': False, 'error': 'Erreur lors de la désactivation'}), 500
     return jsonify({'ok': True, 'message': '2FA désactivée. Veuillez vous reconnecter.'})

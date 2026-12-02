@@ -19,9 +19,10 @@ from datetime import datetime
 
 from flask import Blueprint, request, jsonify, render_template
 
-from db.supabase import sb_get, sb_get_one, sb_patch_if_pending, sb_delete_multi
+from db.supabase import sb_get, sb_get_one, sb_patch, sb_patch_if_pending
 from services.auth import admin_required, get_current_user, csrf_protect
 from services.transactions import settle_transaction
+from services.money import MoneyError
 from services.audit import log_admin_action
 
 logger = logging.getLogger('flinpay.routes.admin.payments')
@@ -89,42 +90,41 @@ def api_admin_get_transactions():
 @admin_required
 @csrf_protect
 def api_admin_update_transaction(token):
-    data = request.get_json() or {}
-    data = {k: v for k, v in data.items() if k in _EDITABLE_TX_FIELDS}
-    if 'status' in data and data['status'] not in _VALID_TX_STATUSES:
-        return jsonify({'ok': False, 'error': 'Statut invalide'}), 400
-    if not data:
-        return jsonify({'ok': False, 'error': 'Aucun champ modifiable dans la requête'}), 400
-
+    data = request.get_json(silent=True) or {}
     tx = sb_get_one('transactions', 'token', token)
     if not tx:
         return jsonify({'ok': False, 'error': 'Introuvable'}), 404
 
     new_status = data.get('status')
-    if new_status and new_status != tx.get('status') and tx.get('status') == 'pending':
-        # Transition surveillée par un humain (admin) mais toujours atomique
-        # et suivie des mêmes effets de bord que n'importe quel autre chemin.
-        update = dict(data)
-        if new_status == 'paid':
-            update['paid_at'] = datetime.utcnow().isoformat()
-        if sb_patch_if_pending('transactions', 'token', token, update):
-            settle_transaction(tx, new_status)
-            log_admin_action('transaction_force_status', {'token': token, 'new_status': new_status})
-            return jsonify({'ok': True})
-        return jsonify({'ok': False, 'error': 'La transaction a changé de statut entre-temps'}), 409
+    if new_status is not None:
+        # Un admin ne peut QUE clôturer une transaction en attente comme échouée.
+        # Passer manuellement à 'paid' créerait de l'argent : interdit.
+        if new_status != 'failed':
+            return jsonify({'ok': False, 'error': 'Seule la clôture en échec est permise manuellement'}), 409
+        if tx.get('status') != 'pending':
+            return jsonify({'ok': False, 'error': 'Seules les transactions en attente peuvent changer de statut'}), 409
+        if not sb_patch_if_pending('transactions', 'token', token, {'status': 'failed'}):
+            return jsonify({'ok': False, 'error': 'La transaction a changé de statut entre-temps'}), 409
+        try:
+            settle_transaction(dict(tx, status='failed'), 'failed')
+        except MoneyError:
+            pass
+        log_admin_action('transaction_force_failed', {'token': token})
+        return jsonify({'ok': True})
 
-    from db.supabase import sb_patch_multi
-    ok = sb_patch_multi('transactions', {'token': token}, data)
-    if ok:
-        log_admin_action('transaction_update', {'token': token, 'fields': list(data.keys())})
-    return jsonify({'ok': ok})
+    if 'note' in data:
+        note = str(data.get('note') or '')[:500]
+        if not sb_patch('transactions', 'token', token, {'note': note}):
+            return jsonify({'ok': False, 'error': 'Mise à jour impossible'}), 500
+        log_admin_action('transaction_note', {'token': token})
+        return jsonify({'ok': True})
+
+    return jsonify({'ok': False, 'error': 'Aucun champ modifiable dans la requête'}), 400
 
 
 @admin_payments_bp.route('/api/admin/transactions/<token>', methods=['DELETE'])
 @admin_required
 @csrf_protect
 def api_admin_delete_transaction(token):
-    ok = sb_delete_multi('transactions', {'token': token})
-    if ok:
-        log_admin_action('transaction_delete', {'token': token})
-    return jsonify({'ok': ok})
+    log_admin_action('transaction_delete_refused', {'token': token})
+    return jsonify({'ok': False, 'error': 'Suppression interdite : les transactions sont conservées'}), 405

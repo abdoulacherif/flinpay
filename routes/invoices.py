@@ -15,6 +15,8 @@ from services import gateway
 from services import fx
 from services.invoices import generate_invoice_number, compute_invoice_amount, clean_invoice_items
 from services.tracking import get_request_client_info
+from services.features import is_enabled, merchant_payment_denial
+from services.money import MoneyError, attach_gateway_reference, mark_failed, row_ok
 
 logger = logging.getLogger('flinpay.routes.invoices')
 
@@ -162,64 +164,76 @@ def api_invoice_pay(token):
     if invoice.get('status') == 'draft':
         return jsonify({'ok': False, 'error': "Cette facture n'est pas encore disponible au paiement"}), 400
 
+    merchant = get_user_by_id(invoice['user_id'])
+    if not merchant or not merchant.get('is_active', True):
+        return jsonify({'ok': False, 'error': 'Facture indisponible'}), 403
+    if not is_enabled(invoice['user_id'], 'feature.invoices'):
+        return jsonify({'ok': False, 'error': 'Le paiement de factures est désactivé pour ce compte'}), 403
+
     allowed, quota_error = check_quota(invoice['user_id'])
     if not allowed:
         return jsonify({'ok': False, 'error': quota_error}), 403
 
-    data = request.get_json() or {}
-    phone = (data.get('phone') or invoice.get('client_phone') or '').strip()
-    operator = data.get('operator', '')
+    data = request.get_json(silent=True) or {}
+    phone = (data.get('phone') or invoice.get('client_phone') or '').strip()[:30]
+    operator = str(data.get('operator', '')).strip()
     customer_country = str(data.get('country', '')).strip().upper()
-    
     if not phone:
         return jsonify({'ok': False, 'error': 'Numéro de téléphone requis'}), 400
     if customer_country not in {c['code'] for c in config.COUNTRIES}:
         return jsonify({'ok': False, 'error': 'Pays invalide'}), 400
 
-    amount = invoice['amount']
-    merchant = get_user_by_id(invoice['user_id'])
-    merchant_currency = get_currency_for_country(merchant.get('country'))
-
-    if is_login_blocked(merchant) or is_country_blocked(merchant, customer_country) or is_operator_blocked(merchant, operator):
+    denial = merchant_payment_denial(merchant, customer_country, operator)
+    if denial:
         log_user_activity(invoice['user_id'], 'payment_blocked', {'country': customer_country, 'operator': operator, 'via': 'invoice'})
-        return jsonify({'ok': False, 'error': "Ce moyen de paiement est actuellement indisponible pour ce marchand"}), 403
+        return jsonify({'ok': False, 'error': denial}), 403
 
     service = gateway.find_service(customer_country, operator, for_operation='collect')
     if not service:
         return jsonify({'ok': False, 'error': "Opérateur indisponible pour ce pays"}), 400
+    otp = str(data.get('otp') or '').strip() or None
+    if service.get('is_need_otp') and not otp:
+        return jsonify({'ok': False, 'error': 'Code de confirmation (OTP) requis', 'requires_otp': True}), 400
 
+    amount = invoice['amount']
+    merchant_currency = get_currency_for_country(merchant.get('country'))
     base_price = amount if merchant_currency == service['currency'] else fx.convert(amount, merchant_currency, service['currency'])
     if base_price is None:
         return jsonify({'ok': False, 'error': f"Ce moyen de paiement ({service['currency']}) n'est pas compatible avec cette facture"}), 400
     base_amount = amount_with_markup(base_price)
 
-    result = gateway.collect_payment(
-        base_amount=base_amount, currency=service['currency'], service=service,
-        customer_wallet=phone, description=f"Facture {invoice['invoice_number']}",
-        invoice_reference=invoice['invoice_number'],
-    )
-    if not result['ok']:
-        return jsonify({'ok': False, 'error': result['error']}), 502
-
     tx_token = 'fp_tx_' + uuid_lib.uuid4().hex[:20]
     customer_name = invoice.get('client_name') or 'Client'
 
-    tx = sb_post('transactions', {
+    # 1. Trace AVANT l'encaissement. Index unique (user, order_id) : une seule
+    #    tentative vivante par facture, sans double débit possible.
+    created = sb_post('transactions', {
         'token': tx_token, 'order_id': invoice['invoice_number'], 'amount': base_price,
-        'client_amount': result['customer_charge'], 'fee_amount': round(result['customer_charge'] - base_price, 2),
         'client_name': customer_name, 'client_phone': phone, 'country': merchant.get('country', ''),
         'currency': service['currency'], 'status': 'pending', 'environment': 'production',
-        'user_id': invoice['user_id'], 'operator': operator,
-        'gateway_reference': result['transaction_reference'], 'invoice_token': token,
+        'user_id': invoice['user_id'], 'operator': operator, 'invoice_token': token,
         **get_request_client_info(),
-        'created_at': datetime.utcnow().isoformat()
+        'created_at': datetime.utcnow().isoformat(),
     })
-    if not tx or (isinstance(tx, dict) and tx.get('_error')):
+    if not row_ok(created):
+        if isinstance(created, dict) and created.get('_status') == 409:
+            return jsonify({'ok': False, 'error': 'Un paiement est déjà en cours pour cette facture'}), 409
         return jsonify({'ok': False, 'error': 'Erreur lors de la création du paiement'}), 500
 
+    # 2. Encaissement idempotent sur le token.
+    result = gateway.collect_payment(
+        base_amount=base_amount, currency=service['currency'], service=service,
+        customer_wallet=phone, description=f"Facture {invoice['invoice_number']}"[:200],
+        invoice_reference=invoice['invoice_number'], transaction_uuid=tx_token, otp=otp,
+    )
+    if not result['ok']:
+        mark_failed(tx_token)
+        return jsonify({'ok': False, 'error': result['error']}), 502
+
+    attach_gateway_reference(tx_token, result, base_price)
     log_user_activity(invoice['user_id'], 'payment_created', {'token': tx_token, 'amount': base_price, 'via': 'invoice'})
     return jsonify({
         'ok': True, 'tx_token': tx_token,
         'confirmation_helper': result.get('confirmation_helper'),
-        'message': 'Une confirmation de paiement a été envoyée sur le téléphone du client.'
+        'message': 'Une confirmation de paiement a été envoyée sur le téléphone du client.',
     })

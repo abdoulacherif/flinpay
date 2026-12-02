@@ -10,7 +10,8 @@ from extensions import limiter
 from db.supabase import sb_get_eq, sb_get_one, sb_patch, sb_patch_if_pending, sb_patch_if_field_equals, sb_post
 from services.billing import get_user_by_id, get_subscription_price
 from services import gateway
-from services.transactions import settle_transaction
+from services.transactions import settle_transaction, advance_transaction
+from services.money import MoneyError
 from services.activity_log import log_user_activity
 
 logger = logging.getLogger('flinpay.routes.webhook_callback')
@@ -88,6 +89,11 @@ def webhook_payment_events():
         return jsonify({'received': True}), 200
 
     if tx['status'] != 'pending':
+        try:
+            advance_transaction(tx)  # reprend un crédit resté en attente
+        except MoneyError:
+            logger.critical(f"[webhook] crédit en attente ref={transaction_reference}")
+            return jsonify({'received': False}), 500
         return jsonify({'received': True}), 200
 
     try:
@@ -114,5 +120,9 @@ def webhook_payment_events():
     if not sb_patch_if_pending('transactions', 'token', tx['token'], update):
         return jsonify({'received': True}), 200
 
-    settle_transaction(tx, new_status)
+    try:
+        settle_transaction(tx, new_status)
+    except MoneyError:
+        logger.critical(f"[webhook] crédit non enregistré ref={transaction_reference}")
+        return jsonify({'received': False}), 500  # le prestataire rejouera
     return jsonify({'received': True}), 200

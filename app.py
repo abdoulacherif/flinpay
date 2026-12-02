@@ -96,6 +96,25 @@ def create_app():
         app.register_blueprint(bp)
 
     @app.before_request
+    def _feature_gate():
+        """Passerelle centrale : une page ou un endpoint marchand désactivé pour
+        le compte répond 403, quelle que soit la route appelée."""
+        from services.features import feature_for_request, feature_denial
+        key = feature_for_request(request.path, request.method)
+        if not key:
+            return None
+        from services.auth import get_current_user
+        user = get_current_user()
+        if not user:
+            return None  # la route protégée renvoie elle-même 401 / redirection
+        denial = feature_denial(user['id'], key)
+        if denial:
+            if request.path.startswith('/api/'):
+                return jsonify({'ok': False, 'error': denial}), 403
+            return denial, 403
+        return None
+
+    @app.before_request
     def _csrf_guard():
         if request.method in ('GET', 'HEAD', 'OPTIONS', 'TRACE'):
             return

@@ -522,7 +522,9 @@ async function startTwofaSetup(){
   errEl.style.display='none';
   document.getElementById('twofa-setup-code').value='';
   try{
-    const r=await apiFetch('/api/2fa/setup',{method:'POST'});
+    const password=window.prompt('Confirmez votre mot de passe pour activer la 2FA :');
+    if(!password){ return; }
+    const r=await apiFetch('/api/2fa/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});
     let data=null; try{data=await r.json();}catch(e){}
     if(!data||!data.ok){ toast((data&&data.error)||('Erreur '+r.status),false); return; }
     document.getElementById('twofa-secret').textContent=data.secret;

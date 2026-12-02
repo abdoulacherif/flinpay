@@ -350,7 +350,12 @@ async function doVerify() {
     let data = null;
     try { data = await r.json(); } catch (e) {}
 
-    if (data && data.ok) {
+    if (data && data.ok && data.requires_2fa) {
+      // Lien magique + 2FA active : la 2FA reste obligatoire.
+      pendingToken = data.pending_token;
+      magicLinkToken = null;
+      goToStep2('Vérification en deux étapes', 'Entrez le code à 6 chiffres généré par votre application.');
+    } else if (data && data.ok) {
       window.location.href = '/dashboard';
     } else if (data) {
       showError(data.error || 'Code invalide');

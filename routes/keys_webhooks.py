@@ -1,6 +1,8 @@
 import logging
 from datetime import datetime
 
+import secrets
+
 from flask import Blueprint, request, jsonify, render_template
 
 from extensions import limiter
@@ -67,7 +69,8 @@ def webhooks_page():
 @keys_webhooks_bp.route('/api/webhooks', methods=['GET'])
 @user_required
 def api_get_webhooks():
-    return jsonify({'ok': True, 'webhooks': sb_get_eq('webhooks', 'user_id', request.user_id, extra_query='order=created_at.desc')})
+    rows = sb_get_eq('webhooks', 'user_id', request.user_id, extra_query='order=created_at.desc')
+    return jsonify({'ok': True, 'webhooks': [{k: v for k, v in w.items() if k != 'secret'} for w in rows]})
 
 @keys_webhooks_bp.route('/api/webhooks', methods=['POST'])
 @user_required
@@ -90,14 +93,19 @@ def api_create_webhook():
     if not events:
         return jsonify({'ok': False, 'error': 'Événement(s) invalide(s)'}), 400
 
+    signing_secret = secrets.token_hex(32)
     row = sb_post('webhooks', {
         'user_id': request.user_id, 'url': url,
         'description': (data.get('description') or '').strip()[:300],
-        'events': events, 'active': True, 'created_at': datetime.utcnow().isoformat()
+        'events': events, 'active': True, 'secret': signing_secret,
+        'created_at': datetime.utcnow().isoformat()
     })
     if not row or (isinstance(row, dict) and row.get('_error')):
         return jsonify({'ok': False, 'error': 'Erreur lors de la création du webhook'}), 500
-    return jsonify({'ok': True, 'webhook': row[0] if isinstance(row, list) else row})
+    saved = row[0] if isinstance(row, list) else row
+    saved = {k: v for k, v in saved.items() if k != 'secret'}
+    # Le secret de signature n'est affiché QU'UNE SEULE FOIS.
+    return jsonify({'ok': True, 'webhook': saved, 'signing_secret': signing_secret})
 
 @keys_webhooks_bp.route('/api/webhooks/<int:wid>', methods=['DELETE'])
 @user_required
@@ -119,7 +127,7 @@ def api_test_webhook(wid):
     if not is_safe_webhook_url(url):
         return jsonify({'ok': False, 'error': 'URL bloquée par la sécurité'}), 403
 
-    result = test_merchant_webhook(url)
+    result = test_merchant_webhook(url, matches[0].get('secret') or '')
     if not result['ok']:
         return jsonify(result), 502
     return jsonify(result)
